@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using Peak.Can.Basic;
 
 namespace Q21API;
@@ -37,7 +37,8 @@ public class NeurofieldCommunityQ21API : NeurofieldCommunityEEGAPI
                 device.Type == NeurofieldCommunityDeviceType.EEG20RevB ||
                 device.Type == NeurofieldCommunityDeviceType.EEG21 ||
                 device.Type == NeurofieldCommunityDeviceType.EEG21RevA ||
-                device.Type == NeurofieldCommunityDeviceType.EEG21RevK
+                device.Type == NeurofieldCommunityDeviceType.EEG21RevK ||
+                device.Type == NeurofieldCommunityDeviceType.EEG21RevM
                )
             {
                 ConnectedEEGDevices.Add(device);
@@ -48,7 +49,9 @@ public class NeurofieldCommunityQ21API : NeurofieldCommunityEEGAPI
         if (ConnectedEEGDevices.Count <= 0)
         {
             Release();
-            throw new Exception("No EEG device found");
+
+            // The adapter opened, so this is almost always a device that is switched off or not cabled
+            throw new PcanException(PcanProblem.DeviceNotAnswering, null, "No EEG device found. ");
         }
         
         // Select the first device on this interface
@@ -57,7 +60,8 @@ public class NeurofieldCommunityQ21API : NeurofieldCommunityEEGAPI
         switch (SelectedEEGDevice.Type)
         {
             case NeurofieldCommunityDeviceType.EEG21RevK:
-                // Q21 Rev-K device scale set to 4.5 volts divided by 2^24 and ADC gain=12 (i.e. without any external instrumentation amplifier analog gain)
+            case NeurofieldCommunityDeviceType.EEG21RevM:
+                // Q21 Rev-K / Rev-M device scale set to 4.5 volts divided by 2^24 and ADC gain=12 (i.e. without any external instrumentation amplifier analog gain)
                 // 4500000 / 8388608 / 12 =  0.044703483581543
                 // also multiply by -1 to change the polarity
                 _scaleFactor = -0.044703483581543;
@@ -77,21 +81,50 @@ public class NeurofieldCommunityQ21API : NeurofieldCommunityEEGAPI
                 _scaleFactor = -0.020873221905779;
                 break;
         }
-        
+
+        // Take control: a device that still streams (a crashed program, an interface released without an abort)
+        // is stopped first, nobody reads that stream. A device that is idle gets no abort.
+        StoppedStreamAtConnect = WasStreamingAtConnect(SelectedEEGDevice);
+        if (!StoppedStreamAtConnect)
+            return;
+
+        try
+        {
+            AbortReceivingEEG();
+
+            if (IsStreaming(SelectedEEGDevice, 100))
+                throw new Exception("Bus error: the EEG device does not stop sending data. Switch it off and on again.");
+        }
+        catch (Exception)
+        {
+            Release();
+            throw;
+        }
     }
+
+    /// <summary>
+    /// True if the device was found streaming when it was opened, and was stopped
+    /// </summary>
+    public bool StoppedStreamAtConnect { get; }
+
+    /// <summary>
+    /// Firmware version of the selected EEG device, e.g. "5.1.0"
+    /// </summary>
+    public string EEGDeviceFirmwareVersion => SelectedEEGDevice.FirmwareVersion;
     
     /// <summary>
     /// returns true if the selected EEG device has impedance measurement capability
     /// </summary>
-    public bool ImpedanceEnabled => SelectedEEGDevice.Type == NeurofieldCommunityDeviceType.EEG21RevK;
+    public bool ImpedanceEnabled => SelectedEEGDevice.ImpedanceCapable;
     
     #region EEG Device Related Functions
     
     /// <summary>
     /// Get a single impedance measurement from all channels
     /// </summary>
-    /// <returns></returns>
-    public double[] ReceiveSingleImpedanceSample(CancellationTokenSource cts)
+    /// <param name="cts">optional: cancels the wait. The values returned after a cancel are not valid</param>
+    /// <returns>impedance of the 20 channels in ohms</returns>
+    public double[] ReceiveSingleImpedanceSample(CancellationTokenSource cts = null)
     {
         var stage = (byte) 0;
         var data = new Tuple<int, int>[20];
@@ -100,7 +133,7 @@ public class NeurofieldCommunityQ21API : NeurofieldCommunityEEGAPI
         
         while (true)
         {
-            if (cts.IsCancellationRequested)
+            if (cts != null && cts.IsCancellationRequested)
                 return impedance;
 
             // Receive one CANBUS message                
@@ -160,8 +193,8 @@ public class NeurofieldCommunityQ21API : NeurofieldCommunityEEGAPI
     /// <summary>
     /// Receive single time EEG sample. unscaled 24 bit integer samples
     /// If the receive buffer has one or more samples gets the oldest sample in the receive buffer and returns immediately.
-    /// Otherwise, waits !1.5 seconds to get a sample
-    /// Timeouts and throws an exception after ~1.5 seconds if no data received.
+    /// Otherwise, waits ~1.4 seconds to get a sample
+    /// Timeouts and throws an exception after ~1.4 seconds if no data received (TimeoutException).
     /// You must call this function at least samplingRate times per second to get a continuous reading.
     /// </summary>
     /// <param name="time"></param>
@@ -202,7 +235,7 @@ public class NeurofieldCommunityQ21API : NeurofieldCommunityEEGAPI
     
     public string GetEEGDeviceInfo()
     {
-        return "Type: " + SelectedEEGDevice.Type + ", Serial: " + SelectedEEGDevice.Serial;
+        return "Type: " + SelectedEEGDevice.Type + ", Serial: " + SelectedEEGDevice.Serial + ", Firmware: " + SelectedEEGDevice.FirmwareVersion;
     }
     
     public byte EEGDeviceSerial => SelectedEEGDevice.Serial;

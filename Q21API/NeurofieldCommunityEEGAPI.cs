@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using Peak.Can.Basic;
 
 namespace Q21API;
@@ -89,8 +89,8 @@ public abstract class NeurofieldCommunityEEGAPI : NeurofieldCommunityCANBUSApiBa
 
     public void Switch2ImpedanceMeasurementMode()
     {
-        if (SelectedEEGDevice.Type != NeurofieldCommunityDeviceType.EEG21RevK)
-            throw new Exception("Only Q21 Rev-K supports switching between EEG / impedance measurement modes.");
+        if (!SelectedEEGDevice.ImpedanceCapable)
+            throw new Exception("Only Q21 Rev-K and Rev-M support switching between EEG / impedance measurement modes.");
         
         var data = new byte[8];
         data[0] = 1;
@@ -101,15 +101,39 @@ public abstract class NeurofieldCommunityEEGAPI : NeurofieldCommunityCANBUSApiBa
 
     public void Switch2EEGMeasurementMode()
     {
-        if (SelectedEEGDevice.Type != NeurofieldCommunityDeviceType.EEG21RevK)
-            throw new Exception("Only Q21 Rev-K supports switching between EEG / impedance measurement modes.");
+        if (!SelectedEEGDevice.ImpedanceCapable)
+            throw new Exception("Only Q21 Rev-K and Rev-M support switching between EEG / impedance measurement modes.");
         
         var data = new byte[8];            
         SendMessage(SelectedEEGDevice, 0x20, data);
     }        
 
+    /// <summary>
+    /// Time the Q21 Rev-M needs after the clock source command. Without the wait it ignores the start command
+    /// that follows (no data on the second recording).
+    /// </summary>
+    public const int ClockSourceSettleMs = 50;
+
+    /// <summary>
+    /// Q21 Rev-M only: tells the device to use its own A/D clock (stand-alone, no sync cable to a second device).
+    /// Command 0xFE, first data byte 0.
+    /// </summary>
+    protected void SetStandAloneClockSource()
+    {
+        SendMessage(SelectedEEGDevice, 0xFE, new byte[8]);
+        Thread.Sleep(ClockSourceSettleMs);
+    }
+
+    /// <summary>
+    /// Triggers the device to start sending EEG samples (8 hours of them, or until the abort).
+    /// Read them with ReceiveSingleEEGDataSample at least 256 times per second.
+    /// </summary>
     public void StartReceivingEEG()
     {
+        // A Rev-M can take its A/D clock from another device over a sync cable. Set it to stand-alone before every start.
+        if (SelectedEEGDevice.Type == NeurofieldCommunityDeviceType.EEG21RevM)
+            SetStandAloneClockSource();
+
         // ReSharper disable once ConvertToConstant.Local
         var nSamples = 256 * 60 * 60 * 8;
 
@@ -157,10 +181,30 @@ public abstract class NeurofieldCommunityEEGAPI : NeurofieldCommunityCANBUSApiBa
             ReceiveSingleEEGDataSample(out _);
     }
 
+    /// <summary>
+    /// Number of abort messages sent to stop the stream, in case one of them is missed
+    /// </summary>
+    public const int AbortMessageCount = 3;
+
+    /// <summary>
+    /// Time between the abort messages. Do not send them back to back.
+    /// </summary>
+    public const int AbortMessageSpacingMs = 5;
+
+    /// <summary>
+    /// Stops the EEG or impedance stream and clears the receive and transmit queues.
+    /// Takes about 0.1 second. Always call it before <see cref="NeurofieldCommunityCANBUSApiBase.Release"/>:
+    /// a device that is not stopped keeps sending.
+    /// </summary>
     public void AbortReceivingEEG()
     {
-        for (var i = 0; i < 50; i++)
+        for (var i = 0; i < AbortMessageCount; i++)
+        {
+            if (i > 0)
+                Thread.Sleep(AbortMessageSpacingMs);
+
             SendMessage(SelectedEEGDevice, 0xFF, new byte[8]);
+        }
 
         Thread.Sleep(100);
 
